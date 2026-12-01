@@ -1,0 +1,9 @@
+﻿# 构建产物
+*.exe
+*.obj
+*.o
+
+# 大表：67 MB 的 cp4+ep8 距离表，首次运行时自动 BFS 生成（约 5 秒），不纳入版本库
+phase2_cp4ep8_dist.bin
+
+# 小型缓存表 kociemba_tables.bin（8.6 MB）已随仓库提供，用于让二次启动 <50 ms
