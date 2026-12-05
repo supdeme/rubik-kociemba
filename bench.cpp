@@ -288,6 +288,8 @@ int main(int argc, char** argv) {
     std::cout << "average moves       : " << avgLen << "\n";
     std::cout << "max moves           : " << maxLen << "\n";
     std::cout << "average time (ms)   : " << avgTime << "\n";
+    std::cout << "median time (ms)    : " << percentile(times, 0.50) << "\n";
+    std::cout << "P95 time (ms)       : " << percentile(times, 0.95) << "\n";
     std::cout << "P99 time (ms)       : " << percentile(times, 0.99) << "\n";
     std::cout << "max time (ms)       : " << maxTime << "\n";
     std::cout << "average nodes       : "

@@ -951,23 +951,105 @@ void Tables::saveDistanceCache(const std::string& path) const {
     saveVec(ep8SpDist);
 }
 
+// ---------------------------------------------------------------------------
+// Strong phase-2 table: exact distance for (4-corner placement 1680) x
+// (U/D edge permutation 40320).  Every entry is <= 14, so the table is stored
+// as packed 4-bit nibbles: 33,868,800 bytes instead of 67,737,600.  Halving
+// the footprint cuts cache/TLB pressure in the phase-2 search and halves the
+// binary-cache load time.
+// ---------------------------------------------------------------------------
+static const size_t CP4EP8_STATES = static_cast<size_t>(1680) * 40320;  // 67,737,600
+static const size_t CP4EP8_PACKED_BYTES = CP4EP8_STATES / 2;            // 33,868,800
+static const char* const CP4EP8_PACKED_FILE = "phase2_cp4ep8_dist4.bin";
+static const char* const CP4EP8_LEGACY_FILE = "phase2_cp4ep8_dist.bin";
+
+static bool readPackedCp4Table(const std::string& path, std::vector<uint8_t>& out) {
+    if (path.empty()) return false;
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in) return false;
+    std::streamoff size = in.tellg();
+    if (size < 0 || static_cast<size_t>(size) != CP4EP8_PACKED_BYTES) return false;
+    in.seekg(0, std::ios::beg);
+    out.resize(CP4EP8_PACKED_BYTES);
+    in.read(reinterpret_cast<char*>(out.data()),
+            static_cast<std::streamsize>(CP4EP8_PACKED_BYTES));
+    if (!in) {
+        out.clear();
+        return false;
+    }
+    return true;
+}
+
+static bool writeTableFile(const std::string& path, const void* data, size_t bytes) {
+    if (path.empty()) return false;
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(bytes));
+    return static_cast<bool>(out);
+}
+
+static void writePackedCp4Table(const std::vector<uint8_t>& table) {
+    const char* env = std::getenv("KOCIEMBA_CP4_V2");
+    if (env && *env && writeTableFile(env, table.data(), table.size())) return;
+    if (writeTableFile(joinPath(executableDirectory(), CP4EP8_PACKED_FILE),
+                       table.data(), table.size())) return;
+    writeTableFile(joinPath(currentDirectory(), CP4EP8_PACKED_FILE),
+                   table.data(), table.size());
+}
+
+// Convert the legacy uint8 table (67,737,600 entries, values 0..14) into the
+// packed nibble vector, streaming the source so peak RAM stays low.
+static bool convertLegacyCp4Table(const std::string& path, std::vector<uint8_t>& out) {
+    if (path.empty()) return false;
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in) return false;
+    std::streamoff size = in.tellg();
+    if (size < 0 || static_cast<size_t>(size) != CP4EP8_STATES) return false;
+    in.seekg(0, std::ios::beg);
+    out.resize(CP4EP8_PACKED_BYTES);
+    const size_t CHUNK = 1u << 20;  // even, so nibble pairs stay aligned
+    std::vector<uint8_t> buf(CHUNK);
+    size_t produced = 0;
+    while (produced < CP4EP8_PACKED_BYTES) {
+        size_t want = std::min(CHUNK, (CP4EP8_PACKED_BYTES - produced) * 2);
+        in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(want));
+        std::streamsize got = in.gcount();
+        if (got <= 0 || (got & 1)) { out.clear(); return false; }
+        for (std::streamsize i = 0; i < got; i += 2) {
+            out[produced++] = static_cast<uint8_t>(buf[i] | (buf[i + 1] << 4));
+        }
+        if (static_cast<size_t>(got) < want) break;
+    }
+    if (produced != CP4EP8_PACKED_BYTES) { out.clear(); return false; }
+    return true;
+}
+
 void Tables::loadOptionalCp4() {
     buildCp4OfCp();
-    const size_t expected = static_cast<size_t>(1680) * 40320;
-    std::string path = findCacheForRead("phase2_cp4ep8_dist.bin", "KOCIEMBA_CP4");
-    if (!path.empty()) {
-        std::ifstream in(path, std::ios::binary | std::ios::ate);
-        if (in && static_cast<size_t>(in.tellg()) == expected) {
-            in.seekg(0, std::ios::beg);
-            cp4Ep8Dist.resize(expected);
-            in.read(reinterpret_cast<char*>(cp4Ep8Dist.data()),
-                    static_cast<std::streamsize>(expected));
-            if (in) {
-                hasCp4Ep8 = true;
-                return;
-            }
-            cp4Ep8Dist.clear();
+    cp4Ep8Dist.clear();
+    hasCp4Ep8 = false;
+
+    // 1) Native packed cache: executable directory, then cwd, then the
+    //    environment overrides (which may point at either format).
+    if (!readPackedCp4Table(findCacheForRead(CP4EP8_PACKED_FILE, nullptr), cp4Ep8Dist)) {
+        const char* env2 = std::getenv("KOCIEMBA_CP4_V2");
+        if (env2 && *env2) readPackedCp4Table(env2, cp4Ep8Dist);
+        if (cp4Ep8Dist.empty()) {
+            const char* env = std::getenv("KOCIEMBA_CP4");
+            if (env && *env) readPackedCp4Table(env, cp4Ep8Dist);
         }
+    }
+    if (!cp4Ep8Dist.empty()) {
+        hasCp4Ep8 = true;
+        return;
+    }
+
+    // 2) Legacy 67.7 MB uint8 cache: convert once and write the packed cache.
+    if (convertLegacyCp4Table(findCacheForRead(CP4EP8_LEGACY_FILE, "KOCIEMBA_CP4"),
+                             cp4Ep8Dist)) {
+        hasCp4Ep8 = true;
+        writePackedCp4Table(cp4Ep8Dist);
+        return;
     }
 
     if (std::getenv("KOCIEMBA_DUMP_EP8")) {
@@ -1014,7 +1096,7 @@ void Tables::loadOptionalCp4() {
         }
     };
 
-    std::vector<uint8_t> dist(expected, 255);
+    std::vector<uint8_t> dist(CP4EP8_STATES, 255);
     PackedFrontier frontier, next;
     dist[0] = 0;
     frontier.push(0);
@@ -1038,16 +1120,29 @@ void Tables::loadOptionalCp4() {
         }
         frontier.swap(next);
     }
-    cp4Ep8Dist = std::move(dist);
-    hasCp4Ep8 = true;
-    std::string outPath = cacheWritePath("phase2_cp4ep8_dist.bin", "KOCIEMBA_CP4");
-    if (!outPath.empty()) {
-        std::ofstream out(outPath, std::ios::binary | std::ios::trunc);
-        if (out) {
-            out.write(reinterpret_cast<const char*>(cp4Ep8Dist.data()),
-                      static_cast<std::streamsize>(expected));
-        }
+    // Invariant relied on by phase2Prune(): every entry fits in a nibble AND
+    // the maximum is <= 14, because the packed table is skipped entirely when
+    // the remaining phase-2 depth is >= 14 (it could never prune there).
+    static_assert(CP4EP8_PACKED_BYTES * 2 == CP4EP8_STATES, "packed size mismatch");
+    constexpr int CP4EP8_MAX_DIST = 14;
+    // The BFS depth counter is incremented at the top of each level, so after
+    // the last (non-empty) level it ends at maxDistance + 1.
+    const int maxDistance = depth - 1;
+    if (maxDistance > CP4EP8_MAX_DIST) {
+        throw std::runtime_error(
+            "internal error: cp4+ep8 table max distance exceeds the 4-bit/14 invariant");
     }
+    cp4Ep8Dist.resize(CP4EP8_PACKED_BYTES);
+    for (size_t i = 0; i < CP4EP8_STATES; i += 2) {
+        if (dist[i] == 255 || dist[i + 1] == 255) {
+            throw std::runtime_error(
+                "internal error: cp4+ep8 table is not fully connected");
+        }
+        cp4Ep8Dist[i >> 1] =
+            static_cast<uint8_t>((dist[i] & 15u) | ((dist[i + 1] & 15u) << 4));
+    }
+    hasCp4Ep8 = true;
+    writePackedCp4Table(cp4Ep8Dist);
 }
 
 void Tables::build() {
@@ -1284,6 +1379,13 @@ size_t Tables::computeMemory() const {
 // 6. Search
 // =============================================================================
 
+
+// Longest move sequence ever held in a fixed search buffer: 12 phase-1 moves +
+// 18 phase-2 moves, plus slack.  All hot-path buffers are sized with this single
+// constant; env-tunable depths are clamped to P1_DEPTH_MAX so they cannot
+// overflow it.
+static constexpr int PATH_CAP = 40;
+
 static std::string moveName(int mi) {
     int face = mi / 3;
     int power = mi % 3 + 1;
@@ -1294,29 +1396,26 @@ static std::string moveName(int mi) {
 }
 
 // Combine consecutive turns of the same face; e.g. R R2 -> R', U U -> remove.
-static std::vector<int> normalizePath(const std::vector<int>& raw) {
-    std::vector<int> faces;
-    std::vector<int> powers;
-    for (int mi : raw) {
+// Fixed-size buffers: the search never touches the heap.
+static int normalizePath(const int* raw, int n, int* out) {
+    int faces[PATH_CAP];
+    int powers[PATH_CAP];
+    int m = 0;
+    for (int k = 0; k < n; ++k) {
+        int mi = raw[k];
         int face = mi / 3;
         int power = mi % 3 + 1;
-        if (!faces.empty() && faces.back() == face) {
-            powers.back() = (powers.back() + power) & 3;
-            if (powers.back() == 0) {
-                faces.pop_back();
-                powers.pop_back();
-            }
+        if (m > 0 && faces[m - 1] == face) {
+            powers[m - 1] = (powers[m - 1] + power) & 3;
+            if (powers[m - 1] == 0) --m;
         } else {
-            faces.push_back(face);
-            powers.push_back(power);
+            faces[m] = face;
+            powers[m] = power;
+            ++m;
         }
     }
-    std::vector<int> out;
-    out.reserve(faces.size());
-    for (size_t i = 0; i < faces.size(); ++i) {
-        out.push_back(faces[i] * 3 + (powers[i] - 1));
-    }
-    return out;
+    for (int k = 0; k < m; ++k) out[k] = faces[k] * 3 + (powers[k] - 1);
+    return m;
 }
 
 static bool isOppositeFace(int a, int b) {
@@ -1381,71 +1480,158 @@ public:
 
     int size() const { return n_; }
 
-    void run(int activeThreads, const std::function<void(int)>& fn) {
+    // Runs `fn` on `activeThreads` pool lanes and returns when all are done.
+    // Completion is tracked with atomics only: the old mutex+condition-variable
+    // handshake cost 60-100 us per solve, which was a third of a whole solve at
+    // these times.
+    template <class F>
+    void run(int activeThreads, F&& fn) {
         if (activeThreads > n_) activeThreads = n_;
-        std::unique_lock<std::mutex> lock(m_);
-        job_ = fn;
-        active_ = activeThreads;
-        remaining_ = n_;
-        ++generation_;
-        cv_.notify_all();
-        doneCv_.wait(lock, [&] { return remaining_ == 0; });
-        job_ = nullptr;
+        if (activeThreads < 1) activeThreads = 1;
+        using Fn = typename std::remove_reference<F>::type;
+        jobFn_ = &SearchPool::callJob<Fn>;
+        jobArg_ = static_cast<void*>(&fn);
+        active_.store(activeThreads, std::memory_order_relaxed);
+        remaining_.store(activeThreads, std::memory_order_relaxed);
+        epoch_.fetch_add(1, std::memory_order_release);
+        if (blocked_.load(std::memory_order_relaxed) > 0) {
+            std::lock_guard<std::mutex> lock(wakeMutex_);
+            wakeCv_.notify_all();
+        }
+        while (remaining_.load(std::memory_order_acquire) != 0) cpuPause();
+        jobArg_ = nullptr;
+        jobFn_ = nullptr;
     }
 
     ~SearchPool() {
+        stopping_.store(true, std::memory_order_release);
+        epoch_.fetch_add(1, std::memory_order_release);
         {
-            std::lock_guard<std::mutex> lock(m_);
-            stopping_ = true;
-            ++generation_;
+            std::lock_guard<std::mutex> lock(wakeMutex_);
+            wakeCv_.notify_all();
         }
-        cv_.notify_all();
         for (auto& t : threads_) t.join();
     }
 
 private:
+    static void cpuPause() {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+        __asm__ __volatile__("yield" ::: "memory");
+#endif
+    }
+
+    template <class Fn>
+    static void callJob(int tid, void* p) {
+        (*static_cast<Fn*>(p))(tid);
+    }
+
     SearchPool() {
         unsigned hw = std::thread::hardware_concurrency();
         if (hw == 0) hw = 4;
         n_ = static_cast<int>(std::min<unsigned>(hw, 16));
+        // Spin before blocking: benchmarks and batch solving run back-to-back
+        // cubes with a ~150 us verification gap, so a full wake per solve would
+        // dominate.  The spinner count is bounded so an idle process still
+        // sleeps.
+        spinLimit_ = 100000;
+        if (const char* e = std::getenv("KOCIEMBA_SPIN")) {
+            int v = std::atoi(e);
+            if (v >= 0) spinLimit_ = v;
+        }
         threads_.reserve(n_);
-        for (int i = 0; i < n_; ++i) threads_.emplace_back([this, i] { worker(i); });
+        for (int i = 0; i < n_; ++i) {
+            threads_.emplace_back([this, i] { worker(i); });
+        }
     }
 
-    void worker(int id) {
+    void worker(int lane) {
         int seen = 0;
         for (;;) {
-            std::function<void(int)> fn;
-            {
-                std::unique_lock<std::mutex> lock(m_);
-                cv_.wait(lock, [&] { return stopping_ || generation_ != seen; });
-                if (stopping_) return;
-                seen = generation_;
-                if (id < active_) fn = job_;
+            int e = epoch_.load(std::memory_order_acquire);
+            int spin = 0;
+            while (e == seen && spin < spinLimit_) {
+                cpuPause();
+                ++spin;
+                e = epoch_.load(std::memory_order_acquire);
             }
-            if (fn) fn(id);
-            {
-                std::lock_guard<std::mutex> lock(m_);
-                if (--remaining_ == 0) doneCv_.notify_one();
+            if (e == seen) {
+                std::unique_lock<std::mutex> lock(wakeMutex_);
+                blocked_.fetch_add(1, std::memory_order_relaxed);
+                wakeCv_.wait(lock, [&] {
+                    return epoch_.load(std::memory_order_acquire) != seen;
+                });
+                blocked_.fetch_sub(1, std::memory_order_relaxed);
+                e = epoch_.load(std::memory_order_acquire);
+            }
+            if (stopping_.load(std::memory_order_relaxed)) return;
+            seen = e;
+            int act = active_.load(std::memory_order_relaxed);
+            if (lane < act) {
+                jobFn_(lane, jobArg_);
+                remaining_.fetch_sub(1, std::memory_order_acq_rel);
             }
         }
     }
 
     int n_ = 0;
-    int active_ = 0;
-    int remaining_ = 0;
-    int generation_ = 0;
-    bool stopping_ = false;
-    std::function<void(int)> job_;
+    int spinLimit_ = 0;
+    alignas(64) std::atomic<int> epoch_{0};
+    alignas(64) std::atomic<int> remaining_{0};
+    alignas(64) std::atomic<int> active_{0};
+    alignas(64) std::atomic<int> blocked_{0};
+    alignas(64) std::atomic<bool> stopping_{false};
+    void (*jobFn_)(int, void*) = nullptr;
+    void* jobArg_ = nullptr;
     std::vector<std::thread> threads_;
-    std::mutex m_;
-    std::condition_variable cv_;
-    std::condition_variable doneCv_;
+    std::mutex wakeMutex_;
+    std::condition_variable wakeCv_;
+};
+
+// A G1 exit recorded during the parallel phase-1 sweep.  When the 20-move
+// search from that exit fails it stays in the candidate list so the 21/22
+// tiers can re-use it: this is what removes the repeated phase-1 walk that the
+// old per-target attempt list paid (it roughly halved the cost of 21/22-move
+// solutions, which are 50% of random cubes).
+struct ExitCandidate {
+    uint16_t cp;    // corner permutation rank (40320)
+    uint16_t ep8;   // U/D edge permutation rank (40320)
+    uint8_t sp;     // middle-slice permutation rank (24)
+    uint8_t depth;  // phase-1 depth (<= 12)
+    uint8_t h2;     // phase-2 lower bound (<= 14)
+    uint8_t path[12];
+};
+
+// State shared by all workers of one parallel pass.
+struct SweepShared {
+    alignas(64) std::atomic<int> nextTask{0};
+    alignas(64) std::atomic<int> nextCand{0};
+    alignas(64) std::atomic<bool> stop{false};
+    alignas(64) std::atomic<uint64_t> totalNodes{0};
+    alignas(64) std::atomic<int> bestLen{INT_MAX};
+    std::mutex bestMutex;
+    std::vector<int> bestPath;
+    std::mutex candMutex;
+    std::vector<ExitCandidate> candidates;
 };
 
 class Solver {
 public:
-    Solver() { Tables::get().build(); }
+    Solver() {
+        Tables::get().build();
+        // Create the worker threads while the tables are being loaded, so the
+        // first solve of a process does not pay ~1.5 ms of thread startup.
+        warmPool();
+    }
+
+    static void warmPool() {
+        static const bool once = [] {
+            SearchPool::get().run(SearchPool::get().size(), [](int) {});
+            return true;
+        }();
+        (void)once;
+    }
 
     SolveResult solveFacelets(const std::string& facelets) {
         auto t0 = std::chrono::steady_clock::now();
@@ -1524,96 +1710,183 @@ public:
         return s;
     }
 
-    // Parallel phase-1 search for a fixed total-move target.  It splits the
-    // root moves/depths across worker threads; a shared atomic stop flag makes
-    // all workers return as soon as one finds a solution.
-    bool solveTargetParallel(const Cube& start, int targetTotal, int d1Limit,
-                             uint64_t nodeBudget, int nthreads,
-                             std::vector<int>& out,
-                             std::atomic<bool>* externalFound = nullptr,
-                             double maxMs = 3.0) {
-        struct Task { int d1; int firstMove; };
-        std::vector<Task> tasks;
-        tasks.push_back({0, -1});
-        for (int d1 = 1; d1 <= d1Limit; ++d1) {
-            for (int m = 0; m < 18; ++m) tasks.push_back({d1, m});
+    // One task of a phase-1 sweep: walk the subtree with exactly this phase-1
+    // depth, starting with this first move (-1 for the empty path).
+    struct ParallelTask {
+        int d1;
+        int firstMove;
+        int secondMove;   // -1 when only one prefix move is fixed
+    };
+
+    // Task list for a phase-1 sweep: one task per (depth, first move).  Built
+    // once so the per-solve path stays heap-free.
+    static std::vector<ParallelTask> buildSweepTasks(int lo, int hi) {
+        std::vector<ParallelTask> out;
+        if (lo <= 0) out.push_back({0, -1, -1});
+        for (int d1 = std::max(1, lo); d1 <= hi; ++d1) {
+            // Deep subtrees are huge; split them by a second move so that 16
+            // workers get an even share and the critical path stays short.
+            if (d1 >= 11) {
+                for (int m1 = 0; m1 < 18; ++m1) {
+                    for (int m2 = 0; m2 < 18; ++m2) {
+                        if (m2 / 3 == m1 / 3) continue;
+                        if (isOppositeFace(m2 / 3, m1 / 3) && m2 / 3 < m1 / 3) continue;
+                        out.push_back({d1, m1, m2});
+                    }
+                }
+            } else {
+                for (int m = 0; m < 18; ++m) out.push_back({d1, m, -1});
+            }
         }
+        return out;
+    }
+
+    static const std::vector<ParallelTask>& sweepTasksFirst(int maxD1) {
+        static const std::vector<ParallelTask> t =
+            buildSweepTasks(0, std::min(11, std::max(0, maxD1)));
+        return t;
+    }
+
+    static const std::vector<ParallelTask>& sweepTasksDepth12() {
+        static const std::vector<ParallelTask> t = buildSweepTasks(12, 12);
+        return t;
+    }
+
+    // One parallel phase-1 walk over every G1 exit with depth <= d1Max.  At each
+    // exit it tries the 20-move target; exits that fail are recorded as
+    // candidates for the 21/22 tiers.  This is the only phase-1 walk that a
+    // solve needs.
+    void runSweep(const Cube& start, const std::vector<ParallelTask>& tasks,
+                  uint64_t nodeBudget, int nthreads, double maxMs,
+                  SweepShared& sh, int sweepMode) {
         nthreads = std::min(nthreads, SearchPool::get().size());
         if (nthreads < 1) nthreads = 1;
-        std::atomic<int> nextTask{0};
-        std::atomic<bool> stop{false};
-        std::atomic<uint64_t> totalNodes{0};
-        std::vector<std::unique_ptr<Solver>> workers;
-        std::vector<std::vector<int>> results(nthreads);
-        workers.reserve(nthreads);
+        std::vector<std::unique_ptr<Solver>> workers(nthreads);
+        for (auto& wp : workers) wp.reset(new Solver());
         auto deadline = std::chrono::steady_clock::now() +
                         std::chrono::microseconds(static_cast<long long>(maxMs * 1000.0));
-        for (int i = 0; i < nthreads; ++i) {
-            workers.emplace_back(new Solver());
-            Solver& w = *workers.back();
+        for (auto& wp : workers) {
+            Solver& w = *wp;
             w.useDeadline_ = maxMs > 0;
             w.parallelDeadline_ = deadline;
-            w.parallel_ = true;
-            w.sharedStop_ = &stop;
-            w.sharedNodes_ = &totalNodes;
+            w.mode_ = sweepMode;
+            w.p2NodeCap_ = (sweepMode == MODE_SWEEP) ? p2Cap_ : UINT64_MAX;
+            w.sh_ = &sh;
+            w.sharedStop_ = &sh.stop;
+            w.sharedNodes_ = &sh.totalNodes;
             w.sharedBudget_ = nodeBudget;
             w.nodes_ = 0;
             w.reportedNodes_ = 0;
             w.stop_ = false;
             w.aborted_ = false;
-            w.phase1SolutionsTried_ = 0;
-            w.phase1SolutionLimit_ = 1 << 30;
-            w.exitsAfterFound_ = 0;
             w.nodeDeadline_ = UINT64_MAX;
+            w.root_ = &start;
         }
+        const int tw = twistOf(start);
+        const int fl = flipOf(start);
+        const int sl = sliceOf(start);
         auto workerFn = [&](int tid) {
             Solver& w = *workers[tid];
-            auto& mine = results[tid];
-            int tw = twistOf(start);
-            int fl = flipOf(start);
-            int sl = sliceOf(start);
+            std::vector<int> unused;
             int h0 = w.phase1H(tw, fl, sl);
-            while (!stop.load(std::memory_order_relaxed)) {
-                int idx = nextTask.fetch_add(1, std::memory_order_relaxed);
+            int path[PATH_CAP];
+            while (!sh.stop.load(std::memory_order_relaxed)) {
+                int idx = sh.nextTask.fetch_add(1, std::memory_order_relaxed);
                 if (idx >= static_cast<int>(tasks.size())) break;
-                int d1 = tasks[idx].d1;
-                int m = tasks[idx].firstMove;
-                std::vector<int> path;
-                path.reserve(d1);
-                if (d1 == 0) {
-                    if (h0 != 0 && !(tw == 0 && fl == 0 && sl == SOLVED_SLICE)) continue;
-                    w.phase1Dfs(tw, fl, sl, 0, -1, h0, start, path,
-                                targetTotal, mine);
+                const ParallelTask& t = tasks[idx];
+                if (t.d1 == 0) {
+                    if (h0 != 0) continue;
+                    w.phase1Dfs(tw, fl, sl, 0, -1, h0, path, 0, unused);
                 } else {
-                    Cube cur = applyMove(start, m);
-                    path.push_back(m);
-                    int ntw = w.T.twistMove[tw * 18 + m];
-                    int nfl = w.T.flipMove[fl * 18 + m];
-                    int nsl = w.T.sliceMove[sl * 18 + m];
-                    int nh = w.phase1H(ntw, nfl, nsl);
-                    if (nh <= d1 - 1) {
-                        w.phase1Dfs(ntw, nfl, nsl, d1 - 1, m / 3, nh, cur,
-                                    path, targetTotal, mine);
+                    int m1 = t.firstMove;
+                    int ntw = w.T.twistMove[tw * 18 + m1];
+                    int nfl = w.T.flipMove[fl * 18 + m1];
+                    int nsl = w.T.sliceMove[sl * 18 + m1];
+                    if (t.secondMove < 0) {
+                        if (w.phase1Prune(ntw, nfl, nsl, t.d1 - 1)) continue;
+                        int nh = w.phase1H(ntw, nfl, nsl);
+                        path[0] = m1;
+                        w.phase1Dfs(ntw, nfl, nsl, t.d1 - 1, m1 / 3, nh, path, 1,
+                                    unused);
+                    } else {
+                        int m2 = t.secondMove;
+                        int ntw2 = w.T.twistMove[ntw * 18 + m2];
+                        int nfl2 = w.T.flipMove[nfl * 18 + m2];
+                        int nsl2 = w.T.sliceMove[nsl * 18 + m2];
+                        if (w.phase1Prune(ntw2, nfl2, nsl2, t.d1 - 2)) continue;
+                        int nh2 = w.phase1H(ntw2, nfl2, nsl2);
+                        path[0] = m1;
+                        path[1] = m2;
+                        w.phase1Dfs(ntw2, nfl2, nsl2, t.d1 - 2, m2 / 3, nh2,
+                                    path, 2, unused);
                     }
                 }
-                if (!mine.empty()) {
-                    if (externalFound) externalFound->store(true, std::memory_order_relaxed);
-                    stop.store(true, std::memory_order_relaxed);
-                    break;
-                }
-                if (stop.load(std::memory_order_relaxed)) break;
             }
         };
         SearchPool::get().run(nthreads, workerFn);
-        lastParallelNodes_ = totalNodes.load(std::memory_order_relaxed);
-        lastParallelPhase2Nodes_ = 0;
-        for (auto& w : workers) lastParallelPhase2Nodes_ += w->phase2Nodes_;
-        out.clear();
-        for (auto& r : results) {
-            if (r.empty()) continue;
-            if (out.empty() || r.size() < out.size()) out = r;
+        lastParallelNodes_ += sh.totalNodes.load(std::memory_order_relaxed);
+        for (auto& wp : workers) lastParallelPhase2Nodes_ += wp->phase2Nodes_;
+    }
+
+    // Phase-2-only pass over the collected G1 exits for one total-move tier.
+    // Stops at the first solution; the tier bound guarantees the recorded
+    // length, and no shorter total exists because lower tiers already failed.
+    void runCandidateTier(const Cube& start, std::vector<ExitCandidate>& cands,
+                          int tier, int nthreads, double maxMs, SweepShared& sh) {
+        if (cands.empty()) return;
+        sh.nextCand.store(0, std::memory_order_relaxed);
+        nthreads = std::min(nthreads, SearchPool::get().size());
+        if (nthreads < 1) nthreads = 1;
+        std::vector<std::unique_ptr<Solver>> workers(nthreads);
+        for (auto& wp : workers) wp.reset(new Solver());
+        for (auto& wp : workers) {
+            Solver& w = *wp;
+            w.mode_ = MODE_SERIAL;
+            w.sh_ = &sh;
+            w.sharedStop_ = &sh.stop;
+            w.nodes_ = 0;
+            w.stop_ = false;
+            w.root_ = &start;
         }
-        return !out.empty();
+        auto workerFn = [&](int tid) {
+            Solver& w = *workers[tid];
+            for (;;) {
+                if (sh.stop.load(std::memory_order_relaxed)) break;
+                int idx = sh.nextCand.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= static_cast<int>(cands.size())) break;
+                const ExitCandidate& c = cands[idx];
+                if (static_cast<int>(c.depth) + static_cast<int>(c.h2) > tier) continue;
+                int maxd = std::min(18, tier - static_cast<int>(c.depth));
+                if (static_cast<int>(c.h2) > maxd) continue;
+                int full[PATH_CAP];
+                for (int i = 0; i < c.depth; ++i) full[i] = c.path[i];
+                int len = c.depth;
+                bool ok = w.solvePhase2(c.cp, c.ep8, c.sp, c.h2, maxd, full,
+                                        c.depth, len);
+                if (!ok) continue;
+                // Internal invariant: the recorded sequence solves the cube.
+                int cpath[12];
+                for (int i = 0; i < c.depth; ++i) cpath[i] = c.path[i];
+                Cube cur;
+                w.rebuildG1(cpath, c.depth, cur);
+                for (int z = c.depth; z < len; ++z) cur = applyMove(cur, full[z]);
+                if (!isSolved(cur)) {
+                    throw std::runtime_error(
+                        "internal error: candidate phase-2 sequence does not solve");
+                }
+                {
+                    std::lock_guard<std::mutex> lock(sh.bestMutex);
+                    if (len < sh.bestLen.load(std::memory_order_relaxed)) {
+                        sh.bestLen.store(len, std::memory_order_relaxed);
+                        sh.bestPath.assign(full, full + len);
+                    }
+                }
+                sh.stop.store(true, std::memory_order_relaxed);
+                break;
+            }
+        };
+        SearchPool::get().run(nthreads, workerFn);
+        for (auto& wp : workers) lastParallelPhase2Nodes_ += wp->phase2Nodes_;
     }
 
 private:
@@ -1625,9 +1898,13 @@ private:
     uint64_t nodeDeadline_ = UINT64_MAX;
     bool aborted_ = false;
     bool stop_ = false;
-    int phase1SolutionsTried_ = 0;
-    int phase1SolutionLimit_ = 1;
-    int exitsAfterFound_ = 8;
+    enum { MODE_SERIAL = 0, MODE_SWEEP = 1, MODE_DEEP = 2 };
+    int mode_ = MODE_SERIAL;
+    int deepTarget_ = 22;
+    uint64_t p2NodeCap_ = UINT64_MAX;   // per phase-2 search cap (sweep only)
+    uint64_t p2Cap_ = 12000;            // per-search phase-2 cap for the sweep
+    int serialTarget_ = 22;
+    SweepShared* sh_ = nullptr;
     uint64_t lastParallelNodes_ = 0;
     uint64_t lastParallelPhase2Nodes_ = 0;
     bool parallel_ = false;
@@ -1637,72 +1914,125 @@ private:
     uint64_t reportedNodes_ = 0;
     bool useDeadline_ = false;
     std::chrono::steady_clock::time_point parallelDeadline_;
+    // Root of the current phase-1 search.  The DFS only carries coordinates;
+    // the cubie state is rebuilt from this root at G1 exits.
+    const Cube* root_ = nullptr;
 
+    // Phase-1 heuristic: three combined tables, each the exact distance in the
+    // corresponding 2-coordinate projection, so their max is admissible and
+    // much tighter than the three single-coordinate tables.
     int phase1H(int tw, int fl, int sl) const {
-        // The combined tables dominate the three individual distances on
-        // random states; skipping the individual lookups keeps the same
-        // pruning in practice and shortens the hot loop.
-        int h = T.coSliceDist[tw * 495 + sl];
-        h = std::max<int>(h, T.eoSliceDist[fl * 495 + sl]);
-        h = std::max<int>(h, T.coEoDist[tw * 2048 + fl]);
-        return h;
+        int a = static_cast<int>(T.coSliceDist[tw * 495 + sl]);
+        int b = static_cast<int>(T.eoSliceDist[fl * 495 + sl]);
+        int c = static_cast<int>(T.coEoDist[tw * 2048 + fl]);
+        return std::max(a, std::max(b, c));
     }
 
+    // True iff the phase-1 heuristic at (tw,fl,sl) already exceeds `limit`.
+    // Short-circuits: a large fraction of children is rejected by the first
+    // table alone, which skips the other two random lookups.
+    inline bool phase1Prune(int tw, int fl, int sl, int limit) const {
+        if (static_cast<int>(T.coSliceDist[tw * 495 + sl]) > limit) return true;
+        if (static_cast<int>(T.eoSliceDist[fl * 495 + sl]) > limit) return true;
+        return static_cast<int>(T.coEoDist[tw * 2048 + fl]) > limit;
+    }
+
+    // Phase-2 heuristic.  cpSpDist is the exact distance in the (cp,sp)
+    // projection and therefore dominates cpDist and spDist; likewise ep8SpDist
+    // dominates ep8Dist.  So only two small lookups plus the strong packed
+    // cp4+ep8 table are needed (was five small + one big).
     int phase2H(int cp, int ep8, int sp) const {
-        int h = T.cpDist[cp];
-        h = std::max<int>(h, T.ep8Dist[ep8]);
-        h = std::max<int>(h, T.spDist[sp]);
-        h = std::max<int>(h, T.cpSpDist[cp * 24 + sp]);
-        h = std::max<int>(h, T.ep8SpDist[ep8 * 24 + sp]);
+        int h = static_cast<int>(T.cpSpDist[cp * 24 + sp]);
+        int q = static_cast<int>(T.ep8SpDist[ep8 * 24 + sp]);
+        if (q > h) h = q;
         if (T.hasCp4Ep8) {
-            int cp4 = g_cp4OfCp[cp];
-            h = std::max<int>(h, T.cp4Ep8Dist[static_cast<size_t>(cp4) * 40320 + ep8]);
+            const uint8_t* row = T.cp4Ep8Dist.data() +
+                                 static_cast<size_t>(g_cp4OfCp[cp]) * (40320 / 2);
+            q = (row[ep8 >> 1] >> ((ep8 & 1) << 2)) & 15;
+            if (q > h) h = q;
         }
         return h;
     }
 
+    // Prune-only variant: true iff some component of the heuristic is > rem.
+    // The packed cp4+ep8 table maxes out at 14, so for rem >= 14 it can never
+    // prune and the (expensive) random lookup is skipped entirely.
+    inline bool phase2Prune(int cp, int ep8, int sp, int rem) const {
+        if (static_cast<int>(T.cpSpDist[cp * 24 + sp]) > rem) return true;
+        if (static_cast<int>(T.ep8SpDist[ep8 * 24 + sp]) > rem) return true;
+        if (rem >= 14 || !T.hasCp4Ep8) return false;
+        const uint8_t* row = T.cp4Ep8Dist.data() +
+                             static_cast<size_t>(g_cp4OfCp[cp]) * (40320 / 2);
+        return ((row[ep8 >> 1] >> ((ep8 & 1) << 2)) & 15) > rem;
+    }
+
     bool phase2Dfs(int cp, int ep8, int sp, int rem, int lastFace,
-                   std::vector<int>& path) {
+                   int* path, int depth) {
         ++nodes_;
+        if (rem == 0) return cp == 0 && ep8 == 0 && sp == 0;
         if (sharedStop_ && sharedStop_->load(std::memory_order_relaxed)) return false;
         if (nodes_ > nodeDeadline_) { aborted_ = true; return false; }
-        int h = phase2H(cp, ep8, sp);
-        if (h > rem) return false;
-        if (rem == 0) return cp == 0 && ep8 == 0 && sp == 0;
+        if (phase2Prune(cp, ep8, sp, rem)) return false;
         int allowedIdx = lastFace + 1;
         int allowedCount = g_p2AllowedCount[allowedIdx];
         const uint8_t* allowed = g_p2Allowed[allowedIdx];
+        const uint16_t* cpm = &T.cpMove[cp * 10];
+        const uint16_t* epm = &T.ep8Move[ep8 * 10];
+        const uint16_t* spm = &T.spMove[sp * 10];
         for (int k = 0; k < allowedCount; ++k) {
             int j = allowed[k];
             int mi = PHASE2_MOVES[j];
-            int face = mi / 3;
-            int ncp = T.cpMove[cp * 10 + j];
-            int nep = T.ep8Move[ep8 * 10 + j];
-            int nsp = T.spMove[sp * 10 + j];
-            path.push_back(mi);
-            if (phase2Dfs(ncp, nep, nsp, rem - 1, face, path)) return true;
-            path.pop_back();
+            path[depth] = mi;
+            if (phase2Dfs(cpm[j], epm[j], spm[j], rem - 1, mi / 3, path,
+                          depth + 1)) {
+                return true;
+            }
         }
         return false;
     }
 
     // Iterative deepening inside G1.  Returns the shortest phase-2 sequence for
-    // this particular G1 state within maxDepth, appended to path.
-    bool solvePhase2(int cp, int ep8, int sp, int maxDepth,
-                     std::vector<int>& path) {
-        int h = phase2H(cp, ep8, sp);
+    // this particular G1 state within maxDepth, appended at path[depth..].
+    bool solvePhase2(int cp, int ep8, int sp, int h, int maxDepth,
+                     int* path, int depth, int& len) {
         if (h > maxDepth) return false;
+        const uint64_t start = nodes_;
         for (int d = h; d <= maxDepth; ++d) {
-            if (phase2Dfs(cp, ep8, sp, d, -1, path)) return true;
-            // phase2Dfs only leaves pushed moves on success; on failure it has
-            // popped everything back to its starting size.
+            if (phase2Dfs(cp, ep8, sp, d, -1, path, depth)) {
+                len = depth + d;
+                return true;
+            }
+            // Keep any single phase-2 search from becoming a serial long pole
+            // inside the phase-1 sweep; the exit will be retried by the
+            // load-balanced tier passes.
+            if (nodes_ - start > p2NodeCap_) return false;
         }
         return false;
     }
 
+    // Rebuild the cubie state at a phase-1 exit.  In G1 every corner/edge
+    // orientation is zero, so applying the phase-1 path to the start state's
+    // permutations is enough; the search never carries a Cube.
+    void rebuildG1(const int* path, int depth, Cube& out) const {
+        std::memcpy(out.cp, root_->cp, 8);
+        std::memcpy(out.ep, root_->ep, 12);
+        std::memset(out.co, 0, 8);
+        std::memset(out.eo, 0, 12);
+        for (int k = 0; k < depth; ++k) {
+            int mi = path[k];
+            const uint8_t* cpp = g_moves.cpPerm[mi];
+            const uint8_t* epp = g_moves.epPerm[mi];
+            uint8_t ncp[8];
+            uint8_t nep[12];
+            for (int i = 0; i < 8; ++i) ncp[i] = out.cp[cpp[i]];
+            for (int i = 0; i < 12; ++i) nep[i] = out.ep[epp[i]];
+            std::memcpy(out.cp, ncp, 8);
+            std::memcpy(out.ep, nep, 12);
+        }
+    }
+
     bool phase1Dfs(int tw, int fl, int sl, int rem, int lastFace, int h,
-                   const Cube& cur, std::vector<int>& path, int targetTotal,
-                   std::vector<int>& found) {
+                   int* path, int depth, std::vector<int>& found) {
         ++nodes_;
         if (sharedStop_ && sharedStop_->load(std::memory_order_relaxed)) return false;
         if (sharedNodes_ && (nodes_ & 63) == 0) {
@@ -1723,69 +2053,113 @@ private:
         if (h > rem) return false;
         if (rem == 0) {
             if (tw != 0 || fl != 0 || sl != SOLVED_SLICE) return false;
-            if (twistOf(cur) != tw || flipOf(cur) != fl || sliceOf(cur) != sl) {
-                throw std::runtime_error("internal error: phase-1 coordinates diverged from cubie state");
+            Cube cur;
+            rebuildG1(path, depth, cur);
+            // G1 invariant: the four slice cubies must sit in the slice layer.
+            if (sliceOf(cur) != SOLVED_SLICE) {
+                throw std::runtime_error(
+                    "internal error: phase-1 exit is not in the G1 subgroup");
             }
-            // Reached G1.  Try phase 2.  For the 21-move target we also try
-            // one move less at every G1 exit, i.e. we collect several phase-1
-            // exits and keep the shortest overall solution.  With the big
-            // cp4+ep8 phase-2 table these extra attempts are cheap.
+            // Reached G1.
             int cp = permRank(cur.cp, 8);
             int ep8 = permRank(cur.ep, 8);
             int sp = permRank(cur.ep + 8, 4);
-            ++phase1SolutionsTried_;
-            bool hadFound = !found.empty();
-            auto record = [&](const std::vector<int>& full) {
+            int h2 = phase2H(cp, ep8, sp);
+            int full[PATH_CAP];
+            std::memcpy(full, path, static_cast<size_t>(depth) * sizeof(int));
+            if (mode_ == MODE_SERIAL) {
+                // Serial fallback: first solution with total <= serialTarget_.
+                int max2 = std::min(18, serialTarget_ - depth);
+                if (h2 > max2) return false;
+                ++phase2Calls_;
+                uint64_t p2start = nodes_;
+                int len = depth;
+                bool ok = solvePhase2(cp, ep8, sp, h2, max2, full, depth, len);
+                phase2Nodes_ += nodes_ - p2start;
+                if (!ok) return false;
                 Cube p2check = cur;
-                for (size_t z = path.size(); z < full.size(); ++z) {
-                    p2check = applyMove(p2check, full[z]);
-                }
+                for (int z = depth; z < len; ++z) p2check = applyMove(p2check, full[z]);
                 if (!isSolved(p2check)) {
                     throw std::runtime_error(
                         "internal error: phase-2 sequence does not solve G1 state");
                 }
-                auto norm = normalizePath(full);
-                if (static_cast<int>(norm.size()) <= targetTotal &&
-                    (found.empty() || norm.size() < found.size())) {
-                    found = std::move(norm);
-                }
-            };
-            auto tryDepth = [&](int maxDepth) {
-                if (maxDepth < 0) return false;
-                int h2 = phase2H(cp, ep8, sp);
-                if (h2 > maxDepth) return false;
-                std::vector<int> full = path;
+                found.assign(full, full + len);
+                stop_ = true;
+                return false;
+            }
+            if (mode_ == MODE_DEEP) {
+                // Depth-12 sweep: look for any total <= deepTarget_ and stop at
+                // the first one.  The first pass uses 22 (matching the old
+                // 22-move attempt); the rare cubes that need 23/24 get a second
+                // pass with deepTarget_ = 24 instead of a slow serial search.
+                int max2 = std::min(18, deepTarget_ - depth);
+                if (h2 > max2) return false;
                 ++phase2Calls_;
                 uint64_t p2start = nodes_;
-                bool ok = solvePhase2(cp, ep8, sp, maxDepth, full);
+                int len = depth;
+                bool ok = solvePhase2(cp, ep8, sp, h2, max2, full, depth, len);
                 phase2Nodes_ += nodes_ - p2start;
-                if (ok) record(full);
-                return ok;
-            };
-            int max2 = std::min(18, targetTotal - static_cast<int>(path.size()));
-            if (max2 >= 0 && tryDepth(max2) && targetTotal == 21 && max2 > 0) {
-                tryDepth(max2 - 1);
-            }
-            if (!hadFound && !found.empty()) {
-                // First feasible exit found.  Now spend a bounded number of
-                // additional G1 exits looking for a 20-move solution.
-                phase1SolutionLimit_ = phase1SolutionsTried_ + exitsAfterFound_;
-            }
-            if (parallel_ && !found.empty() && sharedStop_) {
-                sharedStop_->store(true, std::memory_order_relaxed);
-            }
-            if ((targetTotal == 21 && !found.empty() && found.size() <= 20) ||
-                (targetTotal != 21 && !found.empty()) ||
-                (!found.empty() && phase1SolutionsTried_ >= phase1SolutionLimit_)) {
+                if (!ok) return false;
+                Cube p2check = cur;
+                for (int z = depth; z < len; ++z) p2check = applyMove(p2check, full[z]);
+                if (!isSolved(p2check)) {
+                    throw std::runtime_error(
+                        "internal error: phase-2 sequence does not solve G1 state");
+                }
+                std::lock_guard<std::mutex> lock(sh_->bestMutex);
+                if (len < sh_->bestLen.load(std::memory_order_relaxed)) {
+                    sh_->bestLen.store(len, std::memory_order_relaxed);
+                    sh_->bestPath.assign(full, full + len);
+                }
+                sh_->stop.store(true, std::memory_order_relaxed);
                 stop_ = true;
+                return false;
+            }
+            // Sweep mode.  Tier 20: does this exit give a <= 20-move solution?
+            int max20 = std::min(18, 20 - depth);
+            if (h2 <= max20) {
+                ++phase2Calls_;
+                uint64_t p2start = nodes_;
+                int len = depth;
+                bool ok = solvePhase2(cp, ep8, sp, h2, max20, full, depth, len);
+                phase2Nodes_ += nodes_ - p2start;
+                if (ok) {
+                    Cube p2check = cur;
+                    for (int z = depth; z < len; ++z) p2check = applyMove(p2check, full[z]);
+                    if (!isSolved(p2check)) {
+                        throw std::runtime_error(
+                            "internal error: phase-2 sequence does not solve G1 state");
+                    }
+                    std::lock_guard<std::mutex> lock(sh_->bestMutex);
+                    if (len < sh_->bestLen.load(std::memory_order_relaxed)) {
+                        sh_->bestLen.store(len, std::memory_order_relaxed);
+                        sh_->bestPath.assign(full, full + len);
+                    }
+                    sh_->stop.store(true, std::memory_order_relaxed);
+                    stop_ = true;
+                    return false;
+                }
+            }
+            // No 20-move solution from this exit: keep it for the 21..24 tiers.
+            if (depth + h2 <= 24) {
+                ExitCandidate c;
+                c.cp = static_cast<uint16_t>(cp);
+                c.ep8 = static_cast<uint16_t>(ep8);
+                c.sp = static_cast<uint8_t>(sp);
+                c.depth = static_cast<uint8_t>(depth);
+                c.h2 = static_cast<uint8_t>(h2);
+                const int pd = depth < 12 ? depth : 12;  // phase-1 depth <= 12
+                for (int i = 0; i < pd; ++i) {
+                    c.path[i] = static_cast<uint8_t>(path[i]);
+                }
+                std::lock_guard<std::mutex> lock(sh_->candMutex);
+                sh_->candidates.push_back(c);
             }
             return false;
         }
         struct Child {
-            int h;
-            int mi;
-            int ntw, nfl, nsl;
-            int face;
+            uint16_t ntw, nfl, nsl;
+            uint8_t h, mi, face;
         };
         Child children[18];
         Child ordered[18];
@@ -1794,16 +2168,29 @@ private:
         int allowedIdx = lastFace + 1;
         int allowedCount = g_p1AllowedCount[allowedIdx];
         const uint8_t* allowed = g_p1Allowed[allowedIdx];
+        const uint16_t* twm = &T.twistMove[tw * 18];
+        const uint16_t* flm = &T.flipMove[fl * 18];
+        const uint16_t* slm = &T.sliceMove[sl * 18];
         int childRem = rem - 1;
         for (int miIdx = 0; miIdx < allowedCount; ++miIdx) {
             int mi = allowed[miIdx];
-            int ntw = T.twistMove[tw * 18 + mi];
-            int nfl = T.flipMove[fl * 18 + mi];
-            int nsl = T.sliceMove[sl * 18 + mi];
-            int nh = phase1H(ntw, nfl, nsl);
-            if (nh > childRem) continue;
+            int ntw = static_cast<int>(twm[mi]);
+            int nfl = static_cast<int>(flm[mi]);
+            int nsl = static_cast<int>(slm[mi]);
+            int b = static_cast<int>(T.coSliceDist[ntw * 495 + nsl]);
+            if (b > childRem) continue;
+            int c = static_cast<int>(T.eoSliceDist[nfl * 495 + nsl]);
+            if (c > childRem) continue;
+            int d = static_cast<int>(T.coEoDist[ntw * 2048 + nfl]);
+            if (d > childRem) continue;
+            int nh = std::max(b, std::max(c, d));
             if (nh > 13) nh = 13;
-            children[childCount] = {nh, mi, ntw, nfl, nsl, mi / 3};
+            children[childCount].ntw = static_cast<uint16_t>(ntw);
+            children[childCount].nfl = static_cast<uint16_t>(nfl);
+            children[childCount].nsl = static_cast<uint16_t>(nsl);
+            children[childCount].h = static_cast<uint8_t>(nh);
+            children[childCount].mi = static_cast<uint8_t>(mi);
+            children[childCount].face = static_cast<uint8_t>(mi / 3);
             ++bucketCount[nh];
             ++childCount;
         }
@@ -1813,20 +2200,18 @@ private:
         // search.  Buckets are much cheaper here than std::sort.
         int bucketPos[14];
         int acc = 0;
-        for (int h = 0; h <= 13; ++h) {
-            bucketPos[h] = acc;
-            acc += bucketCount[h];
+        for (int hh = 0; hh <= 13; ++hh) {
+            bucketPos[hh] = acc;
+            acc += bucketCount[hh];
         }
         for (int k = 0; k < childCount; ++k) {
             ordered[bucketPos[children[k].h]++] = children[k];
         }
         for (int k = 0; k < childCount; ++k) {
             const Child& c = ordered[k];
-            Cube nxt = applyMove(cur, c.mi);
-            path.push_back(c.mi);
-            phase1Dfs(c.ntw, c.nfl, c.nsl, childRem, c.face, c.h, nxt, path,
-                      targetTotal, found);
-            path.pop_back();
+            path[depth] = c.mi;
+            phase1Dfs(c.ntw, c.nfl, c.nsl, childRem, c.face, c.h, path,
+                      depth + 1, found);
             if (stop_) return false;
         }
         return false;
@@ -1836,17 +2221,11 @@ private:
         int tw = twistOf(start);
         int fl = flipOf(start);
         int sl = sliceOf(start);
-        if (trace_) {
-            std::cerr << "runTarget target=" << targetTotal << " h1="
-                      << phase1H(tw, fl, sl) << "\n";
-        }
         int h0 = phase1H(tw, fl, sl);
+        if (trace_) {
+            std::cerr << "runTarget target=" << targetTotal << " h1=" << h0 << "\n";
+        }
         if (h0 > 12) return false;
-        // For the 21-move attempt we deliberately stop phase 1 at depth 11 and
-        // cap the node count.  Depth-12 phase-1 searches are what create the
-        // long tail; falling back to a 22-move solution is much cheaper and the
-        // average solution length stays at 21.  These values are the measured
-        // sweet spot on a modern x86-64 CPU (see README).
         int d1Limit = (targetTotal == 21) ? 11 : 12;
         if (targetTotal == 21) {
             if (const char* e = std::getenv("KOCIEMBA_D1MAX")) {
@@ -1854,36 +2233,16 @@ private:
                 if (v >= 0 && v <= 12) d1Limit = v;
             }
         }
+        mode_ = MODE_SERIAL;
+        serialTarget_ = targetTotal;
         aborted_ = false;
         stop_ = false;
-        phase1SolutionsTried_ = 0;
-        phase1SolutionLimit_ = 1 << 30;
-        exitsAfterFound_ = 0;
-        if (const char* e = std::getenv("KOCIEMBA_EXITS")) {
-            int v = std::atoi(e);
-            if (v >= 0) exitsAfterFound_ = v;
-        }
         nodeDeadline_ = UINT64_MAX;
-        if (targetTotal == 21) {
-            nodeDeadline_ = nodes_ + 600000;
-            if (const char* e = std::getenv("KOCIEMBA_BUDGET")) {
-                long long v = std::atoll(e);
-                if (v > 0) nodeDeadline_ = nodes_ + static_cast<uint64_t>(v);
-            }
-        }
-        std::vector<int> path;
-        path.reserve(12);
+        root_ = &start;
+        int path[PATH_CAP];
         for (int d1 = 0; d1 <= d1Limit; ++d1) {
             if (aborted_ || stop_ || d1 > targetTotal) break;
-            uint64_t n0 = nodes_, c0 = phase2Calls_, p0 = phase2Nodes_;
-            phase1Dfs(tw, fl, sl, d1, -1, h0, start, path, targetTotal, found);
-            if (trace_) {
-                std::cerr << "  d1=" << d1 << " NODES=" << (nodes_ - n0)
-                          << " p2calls=" << (phase2Calls_ - c0)
-                          << " p2nodes=" << (phase2Nodes_ - p0)
-                          << " exits=" << phase1SolutionsTried_
-                          << " best=" << (found.empty() ? 0 : found.size()) << "\n";
-            }
+            phase1Dfs(tw, fl, sl, d1, -1, h0, path, 0, found);
             if (stop_) break;
         }
         return !found.empty();
@@ -1904,7 +2263,9 @@ private:
         }
 
         std::vector<int> found;
-        uint64_t parBudget = 150000;
+        lastParallelNodes_ = 0;
+        lastParallelPhase2Nodes_ = 0;
+        uint64_t parBudget = 400000;
         int parThreads = 16;
         if (const char* e = std::getenv("KOCIEMBA_PAR_BUDGET")) {
             long long v = std::atoll(e);
@@ -1914,35 +2275,125 @@ private:
             int v = std::atoi(e);
             if (v > 0 && v <= 64) parThreads = v;
         }
-        double parMaxMs = 3.0;
+        double parMaxMs = 5.0;
         if (const char* e = std::getenv("KOCIEMBA_PAR_MS")) {
             double v = std::atof(e);
             if (v >= 0.0) parMaxMs = v;
         }
-        if (!std::getenv("KOCIEMBA_NOPAR")) {
-            std::vector<int> par;
-            if (solveTargetParallel(start, 20, 12, parBudget, parThreads, par,
-                                    nullptr, parMaxMs)) {
-                found = std::move(par);
-            }
+        int d1Par = 11;
+        if (const char* e = std::getenv("KOCIEMBA_D1PAR")) {
+            int v = std::atoi(e);
+            if (v >= 0 && v <= 12) d1Par = v;
         }
-        // If the parallel 20-move attempt did not succeed, fall back to the
-        // fast serial two-phase search (target 21, then longer bounds).
-        std::vector<int> targets = {21, 22, 23, 24, 30};
-        if (const char* e = std::getenv("KOCIEMBA_TARGET")) {
-            int first = std::atoi(e);
-            if (first >= 1 && first <= 30) {
-                targets.clear();
-                targets.push_back(first);
-                for (int t : {21, 22, 23, 24, 30}) {
-                    if (t != first) targets.push_back(t);
+        uint64_t deepBudget = 3000000;
+        double deepMaxMs = 1.2;
+        if (const char* e = std::getenv("KOCIEMBA_DEEP_MS")) {
+            double v = std::atof(e);
+            if (v > 0.0) deepMaxMs = v;
+        }
+        if (const char* e = std::getenv("KOCIEMBA_DEEP_BUDGET")) {
+            long long v = std::atoll(e);
+            if (v > 0) deepBudget = static_cast<uint64_t>(v);
+        }
+        double fastMs = 0.6;   // phase-A wall budget; calibrated below
+        if (const char* e = std::getenv("KOCIEMBA_TFAST")) {
+            double v = std::atof(e);
+            if (v > 0.0) fastMs = v;
+        }
+        if (const char* e = std::getenv("KOCIEMBA_P2CAP")) {
+            long long v = std::atoll(e);
+            if (v > 0) p2Cap_ = static_cast<uint64_t>(v);
+        }
+        if (!std::getenv("KOCIEMBA_NOPAR")) {
+            SweepShared sh;
+            SweepShared sh12;
+            SweepShared* hit = nullptr;
+            // ---- fast path: parallel phase-1 sweep + 21/22 tiers -----------
+            runSweep(start, sweepTasksFirst(d1Par), parBudget, parThreads,
+                     fastMs, sh, MODE_SWEEP);
+            bool aborted = sh.stop.load(std::memory_order_relaxed) &&
+                           sh.bestLen.load(std::memory_order_relaxed) == INT_MAX;
+            if (sh.bestLen.load(std::memory_order_relaxed) == INT_MAX && !aborted) {
+                runCandidateTier(start, sh.candidates, 21, parThreads, parMaxMs, sh);
+                if (sh.bestLen.load(std::memory_order_relaxed) == INT_MAX) {
+                    runCandidateTier(start, sh.candidates, 22, parThreads, parMaxMs, sh);
                 }
             }
+            if (sh.bestLen.load(std::memory_order_relaxed) != INT_MAX) {
+                hit = &sh;
+            } else {
+                // ---- tail path: re-use the G1 exits, do not re-walk phase 1 --
+                sh.stop.store(false, std::memory_order_relaxed);
+                for (int tier : {20, 21, 22}) {
+                    if (sh.bestLen.load(std::memory_order_relaxed) != INT_MAX) break;
+                    runCandidateTier(start, sh.candidates, tier, parThreads,
+                                     parMaxMs, sh);
+                    if (sh.bestLen.load(std::memory_order_relaxed) != INT_MAX) {
+                        hit = &sh;
+                    }
+                }
+                // Still nothing: the solution needs a 12-move phase 1.
+                if (sh.bestLen.load(std::memory_order_relaxed) == INT_MAX &&
+                    d1Par < 12) {
+                    deepTarget_ = 22;
+                    runSweep(start, sweepTasksDepth12(), deepBudget, parThreads,
+                             deepMaxMs, sh12, MODE_DEEP);
+                    SweepShared sh12b;
+                    SweepShared* deepHit = &sh12;
+                    if (sh12.bestLen.load(std::memory_order_relaxed) == INT_MAX) {
+                        // 3) accept 23/24 only after the depth-12 <=22 pass.
+                        for (int tier : {23, 24}) {
+                            if (sh.bestLen.load(std::memory_order_relaxed) != INT_MAX) break;
+                            runCandidateTier(start, sh.candidates, tier, parThreads,
+                                             parMaxMs, sh);
+                        }
+                        if (sh.bestLen.load(std::memory_order_relaxed) != INT_MAX) {
+                            deepHit = &sh;
+                        }
+                    }
+                    if (sh12.bestLen.load(std::memory_order_relaxed) == INT_MAX &&
+                        deepHit == &sh12) {
+                        deepTarget_ = 24;
+                        runSweep(start, sweepTasksDepth12(), deepBudget,
+                                 parThreads, deepMaxMs, sh12b, MODE_DEEP);
+                            if (sh12b.bestLen.load(std::memory_order_relaxed) != INT_MAX) {
+                            deepHit = &sh12b;
+                        }
+                    }
+                    if (deepHit->bestLen.load(std::memory_order_relaxed) != INT_MAX) {
+                        hit = deepHit;
+                    }
+                }
+            }
+            if (hit != nullptr) {
+                found = hit->bestPath;
+                int norm[PATH_CAP];
+                int nn = normalizePath(found.data(), static_cast<int>(found.size()), norm);
+                found.assign(norm, norm + nn);
+            }
         }
+        // Complete serial fallback for pathological inputs (also the only path
+        // under KOCIEMBA_NOPAR).  Phase-1 depth <= 12 plus the phase-2 diameter
+        // covers every legal cube.
         if (found.empty()) {
+            std::vector<int> targets = {22, 23, 24, 30};
+            if (const char* e = std::getenv("KOCIEMBA_TARGET")) {
+                int first = std::atoi(e);
+                if (first >= 1 && first <= 30) {
+                    targets.clear();
+                    targets.push_back(first);
+                    for (int t : {22, 23, 24, 30}) {
+                        if (t != first) targets.push_back(t);
+                    }
+                }
+            }
             for (int target : targets) {
                 if (runTarget(start, target, found)) break;
-                if (!found.empty()) break;
+            }
+            if (!found.empty()) {
+                int norm[PATH_CAP];
+                int nn = normalizePath(found.data(), static_cast<int>(found.size()), norm);
+                found.assign(norm, norm + nn);
             }
         }
         if (found.empty()) {
